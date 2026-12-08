@@ -120,7 +120,23 @@ msgstr ""
 msgid "Paiement Mobupay confirmé."
 msgstr ""
 
-#: includes/class-wc-gateway-mobupay.php:221
+#: includes/class-wc-gateway-mobupay.php:205
+msgid "Statut après paiement"
+msgstr ""
+
+#: includes/class-wc-gateway-mobupay.php:209
+msgid "Statut prévu par WooCommerce (En cours, ou Terminée pour des produits virtuels et téléchargeables)"
+msgstr ""
+
+#: includes/class-wc-gateway-mobupay.php:210
+msgid "Terminée"
+msgstr ""
+
+#: includes/class-wc-gateway-mobupay.php:212
+msgid "Statut donné à la commande quand Mobupay confirme le paiement. Avec « Terminée », le client reçoit le courriel de commande terminée au lieu de celui de commande en cours, et les extensions qui attendent ce statut se déclenchent. Pour des produits à expédier, ne choisissez « Terminée » que si l'expédition est suivie ailleurs."
+msgstr ""
+
+#: includes/class-wc-gateway-mobupay.php:529
 msgid "Paiement Mobupay refusé."
 msgstr ""
 

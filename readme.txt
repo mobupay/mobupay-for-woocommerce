@@ -3,7 +3,7 @@ Contributors: mobulia
 Tags: payments, payment gateway, credit card, woocommerce, new caledonia
 Requires at least: 6.0
 Tested up to: 7.1
-Stable tag: 1.4.1
+Stable tag: 1.4.2
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -101,6 +101,12 @@ Yes. An invoice must carry the customer name and address, so "Customer details" 
 
 == Changelog ==
 
+= 1.4.2 =
+* An order is now paid only once. In automatic capture, Mobupay sends `payment.authorized` and `payment.captured` at the same moment, and both used to mark the order as paid: duplicated order notes, the "New order" and "Processing order" emails sent twice, and stock reduced twice. Each order is now processed under a database lock, and the second notification finds the order already paid.
+* A late `payment.failed` notification no longer marks an already paid order as failed.
+* New "Order status after payment" setting: the status chosen by WooCommerce (default, unchanged) or "Completed", for stores whose extensions wait for that status.
+* Tested with WooCommerce 11.3.
+
 = 1.4.1 =
 * The order now stays "Pending payment" until Mobupay confirms the payment. It was previously set to "On hold" before the customer paid, so WooCommerce sent the "New order" and "Order on hold" emails and reduced stock for every abandoned checkout. Emails and stock reduction now happen when the payment is confirmed.
 
@@ -133,6 +139,9 @@ Yes. An invoice must carry the customer name and address, so "Customer details" 
 * Initial release: hosted payment page, signed webhooks (HMAC V2 anti-replay with V1 fallback), idempotent payment creation, full and partial refunds, EUR/XPF, test mode, HPOS compatibility.
 
 == Upgrade Notice ==
+
+= 1.4.2 =
+Recommended for everyone. Fixes duplicated order notes, duplicated order emails and stock reduced twice when a payment is confirmed. Adds an "Order status after payment" setting.
 
 = 1.4.1 =
 Recommended for everyone. An abandoned checkout no longer sends order emails nor reduces stock: the order stays "Pending payment" until the payment is confirmed.

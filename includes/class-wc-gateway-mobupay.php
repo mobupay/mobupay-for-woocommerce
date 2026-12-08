@@ -19,9 +19,21 @@ use Mobupay\MobupayException;
  * "on-hold" qui s'y trouvait faisait envoyer par WooCommerce "Nouvelle commande" et
  * "Commande en attente", et sortait le stock, pour chaque panier abandonne. Ces effets
  * partent desormais a payment_complete(), au paiement confirme.
+ *
+ * 1.4.2 : handle_webhook() traite chaque commande SOUS un verrou nomme
+ * MySQL. `payment.authorized` et `payment.captured` arrivent ensemble en capture
+ * automatique, et chacun payait la commande : notes, courriels et sortie de stock en
+ * double. Un `payment.failed` tardif ne touche plus une commande payee. Nouveau
+ * reglage « Statut apres paiement » (par defaut WooCommerce, ou Terminee).
  */
 class WC_Gateway_Mobupay extends WC_Payment_Gateway
 {
+    /**
+     * Attente maximale du verrou d'une commande, en secondes. Sous les 10 s au bout
+     * desquelles Mobupay abandonne une livraison : au-dela, il rejouerait de toute facon.
+     */
+    private const ATTENTE_VERROU = 5;
+
     /** Base de l'API selon l'environnement (test/live). */
     private string $apiBase;
 
@@ -44,6 +56,29 @@ class WC_Gateway_Mobupay extends WC_Payment_Gateway
         add_action('woocommerce_update_options_payment_gateways_' . $this->id, [$this, 'process_admin_options']);
         // Endpoint webhook : https://maboutique/?wc-api=mobupay
         add_action('woocommerce_api_mobupay', [$this, 'handle_webhook']);
+        // 1.4.2 — reglage « Statut apres paiement ».
+        add_filter('woocommerce_payment_complete_order_status', [$this, 'statut_apres_paiement'], 10, 3);
+    }
+
+    /**
+     * Statut d'une commande reglee par Mobupay une fois le paiement confirme.
+     *
+     * Ne touche QUE les commandes de cette passerelle : le filtre est global, et un
+     * autre moyen de paiement de la boutique doit garder son propre comportement.
+     *
+     * @param string        $statut   Statut propose par WooCommerce.
+     * @param int           $orderId
+     * @param WC_Order|null $order
+     */
+    public function statut_apres_paiement($statut, $orderId, $order = null)
+    {
+        if (!$order instanceof WC_Order) {
+            $order = wc_get_order($orderId);
+        }
+        if (!$order || $order->get_payment_method() !== $this->id) {
+            return $statut;
+        }
+        return $this->get_option('order_status_after_payment', 'default') === 'completed' ? 'completed' : $statut;
     }
 
     /**
@@ -161,6 +196,20 @@ class WC_Gateway_Mobupay extends WC_Payment_Gateway
                 'type' => 'password',
                 'description' => __('Clé sk_live_* (disponible une fois votre dossier approuvé).', 'mobupay-for-woocommerce'),
                 'default' => '',
+            ],
+            // 1.4.2 — statut de la commande une fois le paiement confirme.
+            // Deux valeurs seulement : « en attente » ou un statut personnalise n'ont pas
+            // de sens juste apres un paiement confirme. Applique par le filtre natif
+            // `woocommerce_payment_complete_order_status` (cf. statut_apres_paiement()).
+            'order_status_after_payment' => [
+                'title' => __('Statut après paiement', 'mobupay-for-woocommerce'),
+                'type' => 'select',
+                'default' => 'default',
+                'options' => [
+                    'default' => __('Statut prévu par WooCommerce (En cours, ou Terminée pour des produits virtuels et téléchargeables)', 'mobupay-for-woocommerce'),
+                    'completed' => __('Terminée', 'mobupay-for-woocommerce'),
+                ],
+                'description' => __('Statut donné à la commande quand Mobupay confirme le paiement. Avec « Terminée », le client reçoit le courriel de commande terminée au lieu de celui de commande en cours, et les extensions qui attendent ce statut se déclenchent. Pour des produits à expédier, ne choisissez « Terminée » que si l\'expédition est suivie ailleurs.', 'mobupay-for-woocommerce'),
             ],
             // PLAN-598 lot B — le champ « Secret de signature des webhooks » a ETE
             // RETIRE. Le marchand devait aller le chercher dans son espace et le
@@ -402,10 +451,57 @@ class WC_Gateway_Mobupay extends WC_Payment_Gateway
         $data = $event['data'] ?? [];
         // externalId = id de commande WooCommerce pose par process_payment().
         $orderId = isset($data['externalId']) ? absint($data['externalId']) : 0;
-        $order = $orderId > 0 ? wc_get_order($orderId) : null;
-        if (!$order) {
+        if ($orderId <= 0) {
             status_header(200); // rien a faire, mais on acquitte pour stopper les retries
             exit;
+        }
+
+        // VERROU PAR COMMANDE (1.4.2). En capture automatique, Mobupay emet
+        // `payment.authorized` et `payment.captured` dans le meme souffle, et les livre
+        // en parallele : deux evenements DIFFERENTS, que l'anti-doublon par identifiant
+        // ne separe pas. Sans verrou, les deux voyaient la commande « non payee » et
+        // appelaient chacun `payment_complete()`, qui teste le statut EN MEMOIRE : notes,
+        // courriels « Nouvelle commande » et « Commande en cours » en double, stock sorti
+        // deux fois (mesure sur le harnais : 20 commandes sur 20, 39 unites pour 20).
+        //
+        // La commande n'est chargee qu'APRES le verrou : un chargement anterieur
+        // remplirait le cache memoire de la requete, et la relecture rendrait cette
+        // photo perimee. Les deux evenements restent capables de marquer la commande
+        // payee : le parcours « carte enregistree » n'emet que `payment.authorized`.
+        $verrou = $this->prendre_verrou_commande($orderId);
+        if ($verrou === 'occupe') {
+            // Une autre livraison traite cette commande depuis plus de ATTENTE_VERROU
+            // secondes. 503 : Mobupay rejoue plus tard, et la commande sera alors a jour.
+            // Repondre 200 perdrait l'evenement si l'autre livraison echouait.
+            $this->log('webhook: order ' . $orderId . ' locked by another delivery, retry requested');
+            $code = 503;
+        } else {
+            // Aucun `exit` ni `status_header` avant le `finally` : PHP n'execute pas un
+            // `finally` traverse par `exit`, et une connexion MySQL persistante
+            // garderait alors le verrou au-dela de la requete.
+            try {
+                $code = $this->traiter_evenement($orderId, $event);
+            } finally {
+                $this->rendre_verrou_commande($orderId, $verrou);
+            }
+        }
+
+        status_header($code);
+        exit;
+    }
+
+    /**
+     * Applique un evenement a sa commande. Appele SOUS le verrou de la commande.
+     *
+     * @param array<string,mixed> $event
+     * @return int Code HTTP a rendre a Mobupay.
+     */
+    private function traiter_evenement(int $orderId, array $event): int
+    {
+        $data = $event['data'] ?? [];
+        $order = wc_get_order($orderId);
+        if (!$order) {
+            return 200; // rien a faire, mais on acquitte pour stopper les retries
         }
 
         // Idempotence cote receiver : on ignore un event deja traite.
@@ -414,8 +510,7 @@ class WC_Gateway_Mobupay extends WC_Payment_Gateway
         // entree vide en tete de la liste anti-doublon a chaque premiere reception.
         $processed = array_values(array_filter((array) $order->get_meta('_mobupay_processed_events')));
         if ($eventId !== '' && in_array($eventId, $processed, true)) {
-            status_header(200);
-            exit;
+            return 200;
         }
 
         switch ($event['type'] ?? '') {
@@ -427,7 +522,12 @@ class WC_Gateway_Mobupay extends WC_Payment_Gateway
                 }
                 break;
             case 'payment.failed':
-                $order->update_status('failed', __('Paiement Mobupay refusé.', 'mobupay-for-woocommerce'));
+                // 1.4.2 : un echec tardif (rejeu d'une premiere tentative refusee, alors
+                // que la seconde a abouti) faisait d'une commande payee une commande
+                // echouee.
+                if (!$order->is_paid()) {
+                    $order->update_status('failed', __('Paiement Mobupay refusé.', 'mobupay-for-woocommerce'));
+                }
                 break;
             case 'payment.expired':
             case 'payment.cancelled':
@@ -452,8 +552,66 @@ class WC_Gateway_Mobupay extends WC_Payment_Gateway
             $order->save();
         }
 
-        status_header(200);
-        exit;
+        return 200;
+    }
+
+    /**
+     * Prend le verrou nomme MySQL de la commande (GET_LOCK), en attendant au plus
+     * ATTENTE_VERROU secondes.
+     *
+     * Le nom porte la base et le prefixe des tables : un verrou nomme vaut pour tout le
+     * serveur MySQL, et deux boutiques hebergees sur la meme instance ne doivent pas
+     * s'attendre l'une l'autre. Il reste sous la limite de 64 caracteres.
+     *
+     * @return string 'obtenu', 'occupe' (delai depasse) ou 'indisponible' (base sans
+     *                verrou nomme, ou erreur : on traite alors sans verrou, comme en
+     *                1.4.1, plutot que de condamner toutes les commandes).
+     */
+    private function prendre_verrou_commande(int $orderId): string
+    {
+        global $wpdb;
+        $avant = $wpdb->suppress_errors(true);
+        $r = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', $this->nom_verrou_commande($orderId), self::ATTENTE_VERROU));
+        $wpdb->suppress_errors($avant);
+
+        if ((string) $r === '1') {
+            return 'obtenu';
+        }
+        if ((string) $r === '0') {
+            return 'occupe';
+        }
+        $this->log('webhook: named lock unavailable (' . ($wpdb->last_error ?: 'NULL') . '), processing order ' . $orderId . ' without lock');
+        return 'indisponible';
+    }
+
+    private function rendre_verrou_commande(int $orderId, string $verrou): void
+    {
+        if ($verrou !== 'obtenu') {
+            return;
+        }
+        global $wpdb;
+        $avant = $wpdb->suppress_errors(true);
+        $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $this->nom_verrou_commande($orderId)));
+        $wpdb->suppress_errors($avant);
+    }
+
+    /**
+     * Nom du verrou nomme d'une commande : `mobupay_wc_<12 hex>_<id>`, 44 caracteres au
+     * plus, sous la limite MySQL de 64.
+     *
+     * L'empreinte est un HMAC de la base et du prefixe des tables, CLE PAR LE SEL DE
+     * L'INSTALLATION (wp_salt). Un verrou nomme vaut pour tout le serveur MySQL : avec
+     * une empreinte calculee sur les seules valeurs devinables (base, prefixe `wp_`), un
+     * voisin d'hebergement mutualise pourrait tenir les verrous de nos commandes et faire
+     * repondre 503 a toutes nos notifications jusqu'a l'abandon des renvois (PLAN-1765,
+     * SEC-1). Le sel reste stable d'une requete a l'autre : le nom aussi.
+     */
+    private function nom_verrou_commande(int $orderId): string
+    {
+        global $wpdb;
+        $base = defined('DB_NAME') ? (string) DB_NAME : '';
+        $empreinte = hash_hmac('sha256', $base . '|' . $wpdb->prefix, wp_salt('auth'));
+        return 'mobupay_wc_' . substr($empreinte, 0, 12) . '_' . $orderId;
     }
 
     /**

@@ -34,6 +34,7 @@ Le script copie le SDK dans `lib/mobupay-php/`, retire le transport cURL (inutil
 | Activer | Oui |
 | Mode test (sandbox) | Oui pour démarrer (clé `sk_test_*`) |
 | Clé API de test / production | Vos clés `sk_test_*` / `sk_live_*`. **Seul secret à saisir.** Le secret de signature des webhooks est récupéré automatiquement à l'enregistrement, et l'enregistrement vérifie du même coup que la clé est valide et vous dit dans quel environnement vous êtes |
+| Statut après paiement | « Statut prévu par WooCommerce » (par défaut : En cours, ou Terminée pour des produits virtuels et téléchargeables) ou « Terminée ». « Terminée » envoie au client le courriel de commande terminée et déclenche les extensions qui attendent ce statut (depuis la 1.4.2) |
 | Base API | `https://api.mobupay.nc` (ne modifier que sur instruction du support Mobupay) |
 
 **URL de webhook (`notificationUrl`)** affichée dans les réglages :
@@ -45,11 +46,12 @@ Le script copie le SDK dans `lib/mobupay-php/`, retire le transport cURL (inutil
 2. `process_payment()` crée une session Mobupay (`reference` = n° de commande, `externalId` = id de commande, `Idempotency-Key` anti double-paiement) et redirige vers la page hébergée. La commande **reste en attente de paiement** (`pending`) : WooCommerce n'envoie aucun courriel et ne sort pas le stock tant que le paiement n'est pas confirmé (PLAN-1631).
 3. Le client paie. Mobupay envoie un **webhook signé** à `notificationUrl`.
 4. Le plugin **vérifie la signature** (`Webhook::verify`, V2 anti-rejeu + repli V1), rapproche la commande via `externalId`, puis :
-   - `payment.captured` / `payment.authorized` → commande **payée** ;
-   - `payment.failed` → **échouée** ;
+   - `payment.captured` / `payment.authorized` → commande **payée** (une seule fois : voir le point 6) ;
+   - `payment.failed` → **échouée**, sauf si la commande est déjà payée (depuis la 1.4.2) ;
    - `payment.expired` / `payment.cancelled` → **annulée** ;
    - `payment.refunded` → note de remboursement.
 5. Le statut est piloté par le **webhook**, jamais par le retour navigateur (non fiable). Idempotent côté receiver (déduplication par `event.id`).
+6. Depuis la 1.4.2 : en capture automatique, `payment.authorized` et `payment.captured` arrivent **au même instant**. Chaque notification est traitée sous un **verrou par commande** (`GET_LOCK` MySQL, 5 s au plus) : la seconde trouve la commande déjà payée et ne refait rien. Si le verrou reste pris plus de 5 s, le plugin répond 503 et Mobupay rejoue la notification plus tard.
 
 ## Remboursement
 
